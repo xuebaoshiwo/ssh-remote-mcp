@@ -1,8 +1,11 @@
 # Codex tools over SSH
 
-When the user requests work on a remote server, use the `codex_ssh` tools. Run `ListTargets_remote_ssh` to find the configured aliases and their current working directories. Pass the chosen alias as `target` on every remote operation. Ask which alias to use if the target is ambiguous.
+Use `codex_ssh` for work on a server the user selects. `ListTargets_remote_ssh` lists configured aliases and current directories. Pass the chosen SSH alias as `target` on each remote operation.
 
-- Use `SetWorkingDirectory_remote_ssh` to change a target's working directory for this session. Wait for confirmation before using relative paths on that target.
-- Use `Read_remote_ssh` before `Edit_remote_ssh` or `Write_remote_ssh` on an existing file. Read the file again after a conflict or SSH reconnect.
-- Use `Bash_remote_ssh` to run commands from the remote target's working directory with its Bash login environment. Run `find`, `grep`, or `rg` on the remote host for search as available.
-- Keep authentication material out of tool arguments, commands, and uploaded files. Use the client's normal protected launch and the configured local SSH authentication.
+- `SetWorkingDirectory_remote_ssh` sets that target's default directory for the MCP session. Wait for confirmation before using relative paths. A command's `workdir` overrides the directory for that call.
+- `exec_command_remote_ssh` takes `cmd`. Use shell commands to inspect and search text files, run tests, or use Git. For commands that need stdin, start with `tty=true`.
+- `write_stdin_remote_ssh` takes the same `target` and the returned `session_id`. Omit `chars` to poll for output. Send characters to a PTY session to continue interacting with it.
+- `apply_patch_remote_ssh` takes a complete Codex patch with `*** Begin Patch` and `*** End Patch`. Inspect the file contents with a command to get the context for the patch.
+- `view_image_remote_ssh` loads an image from the server for visual inspection.
+- Each target reuses its SSH connection while commands are running. After 10 minutes without running or queued work it disconnects. A later operation reconnects and uses the selected directory. A disconnected command session ID expires.
+- Use the configured local SSH authentication. Keep login credentials and keys out of tool arguments, commands, and uploaded files.

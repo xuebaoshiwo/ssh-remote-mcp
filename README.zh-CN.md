@@ -7,12 +7,12 @@
 | 本机客户端 | MCP 注册名 | SSH 服务器上的执行方式 |
 | --- | --- | --- |
 | Claude Code | `claude_ssh` | 通过 `claude mcp serve` 调用原生工具 |
-| Codex | `codex_ssh` | 通过 `codex app-server` 执行文件和命令操作 |
+| Codex | `codex_ssh` | 通过 `codex app-server` 和原生补丁引擎执行 Codex 的命令、补丁和图片操作 |
 
 ## 配置
 
 1. **准备本机。** 安装 Node.js 22 或更新版本和 OpenSSH。Windows 使用系统 OpenSSH，其他平台从 `PATH` 查找 `ssh`。为每台服务器配置 SSH `Host` 别名并核验主机密钥。把 `dev-box` 替换为你的别名，确认 `ssh -o BatchMode=yes dev-box true` 可以用本机密钥或 SSH agent 完成认证。
-2. **准备 Linux 服务器。** 建一个由 SSH 账号拥有的专用目录，从官方发布渠道取得与你的服务器架构匹配的二进制，把需要的后端安装在该目录内。填写可执行文件的实际路径，避免使用符号链接。服务端需要 Bash、`realpath` 和 `mktemp`。Codex 写文件还需要 `/usr/bin/python3`。开发验证使用过 Claude Code 2.1.330、Codex 0.167.0 和 0.170.0。
+2. **准备 Linux 服务器。** 建一个由 SSH 账号拥有的专用目录，从官方发布渠道取得与你的服务器架构匹配的二进制，把需要的后端安装在该目录内。填写可执行文件的实际路径，避免使用符号链接。服务端需要 Bash、`realpath` 和 `mktemp`。开发验证使用过 Claude Code 2.1.330、Codex 0.167.0 和 0.170.0。
 3. **创建目标清单。** 将 [targets.example.json](examples/targets.example.json) 复制为 `targets.json`，替换示例别名和路径。每个目标都要填写 `installRoot` 和对应后端的二进制字段。`projectDir` 是初始远程工作目录，默认等于 `installRoot`。这三个字段都使用 Linux 绝对路径。每个目标都填写两种二进制路径时，两个后端可以共用这份清单。
 4. **注册本机 MCP。** 把示例中的路径替换为本机绝对路径。Windows 路径可以使用正斜杠，例如 `C:/tools/ssh-remote-mcp/targets.json`。如果客户端在 `PATH` 中找不到 `node`，将 `command` 改成 Node.js 可执行文件的绝对路径。
 
@@ -29,18 +29,22 @@
 
 可以对客户端说「用 `ListTargets_remote_ssh` 列出服务器，在 `dev-box` 上运行 `pwd`，再去 `build-box` 运行 `git status --short`」。实际使用时替换成你的 SSH 别名。
 
-| 工具 | 参数和行为 |
-| --- | --- |
-| `ListTargets_remote_ssh` | 列出已配置别名、初始项目目录和当前工作目录。这个调用不会打开 SSH。 |
-| `SetWorkingDirectory_remote_ssh` | 传入 `target` 和 `path`，为当前 MCP 会话设置该目标的工作目录。 |
-| `Read_remote_ssh` | 传入 `target` 和 `path`，可选从 1 开始的 `offset` 及行数 `limit`。 |
-| `Edit_remote_ssh` | 传入 `target`、`path`、`old_string`、`new_string` 和可选的 `replace_all`，精确替换文本。 |
-| `Write_remote_ssh` | 传入 `target`、`path`、`content`，创建或覆盖文件。 |
-| `Bash_remote_ssh` | 传入 `target`、`command` 和可选的毫秒数 `timeout`。使用服务器的登录环境执行非交互 Bash。可以用服务器上的 `find`、`grep` 或 `rg` 搜索。 |
+| 客户端 | 工具 | 参数和行为 |
+| --- | --- | --- |
+| 两者 | `ListTargets_remote_ssh` | 从本机配置列出别名和工作目录。 |
+| 两者 | `SetWorkingDirectory_remote_ssh` | 传入 `target` 和 `path`，为该目标设置当前 MCP 会话的默认目录。 |
+| Claude Code | `Read_remote_ssh` | 传入 `target` 和 `path`，可选从 1 开始的 `offset` 及行数 `limit`。 |
+| Claude Code | `Edit_remote_ssh` | 传入 `target`、`path`、`old_string`、`new_string` 和可选的 `replace_all`。 |
+| Claude Code | `Write_remote_ssh` | 传入 `target`、`path`、`content`。 |
+| Claude Code | `Bash_remote_ssh` | 传入 `target`、`command` 和可选的毫秒数 `timeout`。使用服务器的 Bash 登录环境。 |
+| Codex | `exec_command_remote_ssh` | 传入 `target` 和 `cmd`。可选 `workdir`、兼容 POSIX 的 `shell`、`login`、`tty`、`yield_time_ms` 和 `max_output_tokens`。通过命令读取和搜索文本。 |
+| Codex | `write_stdin_remote_ssh` | 传入同一个 `target` 和命令返回的 `session_id`，省略 `chars` 时轮询输出。需要交互输入时，启动命令时启用 `tty`。 |
+| Codex | `apply_patch_remote_ssh` | 传入 `target` 和完整的 Codex `patch`。由服务器上的 Codex 执行文件新增、修改、移动和删除。 |
+| Codex | `view_image_remote_ssh` | 传入 `target` 和 `path`，读取 PNG、JPEG、GIF 或 WebP，作为 MCP 图片返回。 |
 
-相对路径从对应目标的当前工作目录开始解析。每个目标可以分别设置一次，等工具确认后再使用相对路径。SSH 按需建立。该目标连续 10 分钟没有正在执行或排队的调用时，连接自动关闭。重新连接会沿用本会话中选定的目录，重启网关会恢复 `projectDir`。
+相对路径从对应目标的当前工作目录开始解析。可以分别设置每个目标的目录，等工具确认后再使用相对路径。SSH 按需建立。该目标连续 10 分钟没有运行中或排队的工作时，连接自动关闭。重新连接会沿用本会话中选定的目录，重启网关会恢复 `projectDir`。Codex 的命令会话 ID 在原目标和原连接中有效，取回最终结果后失效。
 
-编辑或覆盖已有文件前，先在当前连接中读取文件。SSH 重连后需要重新读取。Codex 后端会在替换文件前检查内容冲突，支持 16 MiB 以内的 UTF-8 文本，也可在相同大小限制下读取 PNG、JPEG、WebP 和 GIF。
+使用 Claude Code 时，编辑或覆盖已有文件前先读取，连接重建后也要重新读取。使用 Codex 时，先用命令查看文件，再用补丁修改。Codex 的单次补丁和图片上限均为 16 MiB。网关近似计算命令输出的 token 预算，图片显示细节由客户端处理。
 
 ## 凭证和权限
 

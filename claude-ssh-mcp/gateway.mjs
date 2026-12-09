@@ -12,7 +12,7 @@ const codexBackend = process.argv[3] === 'codex' ? await import('../codex-ssh-mc
 const gatewayName = codexBackend ? 'codex-ssh-mcp' : 'claude-ssh-mcp';
 const instructionsFile = new URL(codexBackend ? '../codex-ssh-mcp/AGENTS.md' : './AGENT.md', import.meta.url);
 const protocolVersions = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
-const gatewayVersion = '1.4.0';
+const gatewayVersion = codexBackend ? '2.0.0' : '1.4.0';
 const sshIdleTimeout = 10 * 60_000;
 const ssh = process.platform === 'win32'
   ? join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'OpenSSH', 'ssh.exe')
@@ -55,11 +55,13 @@ const pathProperty = { type: 'string', minLength: 1, description: 'Remote path. 
 function tool(name, description, properties, required, annotations) {
   return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false }, annotations };
 }
-const tools = [
+const gatewayTools = [
   tool('ListTargets_remote_ssh', 'Remote SSH counterpart to listing local workspaces. Lists configured remote SSH aliases, project directories, and current working directories without opening SSH connections.', {}, [], { readOnlyHint: true }),
-  tool('SetWorkingDirectory_remote_ssh', 'Remote SSH counterpart to changing the local working directory. Sets the selected remote server’s working directory for this MCP session. Future file and Bash calls on that target use it. Resolve relative paths from its current directory and wait for success before calling other tools.', {
+  tool('SetWorkingDirectory_remote_ssh', 'Remote SSH counterpart to changing the local working directory. Sets the selected remote server’s working directory for this MCP session. Future file and command calls on that target use it. Resolve relative paths from its current directory and wait for success before calling other tools.', {
     target: targetProperty, path: pathProperty,
   }, ['target', 'path'], { readOnlyHint: false, destructiveHint: false, openWorldHint: true }),
+];
+const claudeTools = [
   tool('Read_remote_ssh', 'Remote SSH version of Claude Code’s local Read tool. Reads a file on the selected remote server with its native Read tool.', {
     target: targetProperty, path: pathProperty,
     offset: { type: 'integer', minimum: 1, description: 'First line to read, starting at one.' },
@@ -79,6 +81,7 @@ const tools = [
     timeout: { type: 'integer', minimum: 1000, maximum: 600000, description: 'Timeout in milliseconds. Default 90000.' },
   }, ['target', 'command'], { readOnlyHint: false, destructiveHint: true, openWorldHint: true }),
 ];
+const tools = [...gatewayTools, ...(codexBackend?.defineTools(tool, targetProperty, pathProperty) ?? claudeTools)];
 const toolDefinitions = new Map(tools.map(item => [item.name, item]));
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 const content = text => ({ type: 'text', text });
@@ -89,11 +92,10 @@ function describeTools(aliases) {
     description: 'Select the SSH alias of the remote server. Current choices: ' + aliases.join(', ') + '.',
   } : { type: 'string', description: 'No remote SSH targets are configured.' };
   return tools.map(tool => {
-    const description = codexBackend?.descriptions[tool.name] ?? tool.description;
     const inputSchema = tool.inputSchema.properties.target
       ? { ...tool.inputSchema, properties: { ...tool.inputSchema.properties, target } }
       : tool.inputSchema;
-    return { ...tool, description, inputSchema };
+    return { ...tool, inputSchema };
   });
 }
 
@@ -285,6 +287,10 @@ class Remote {
       else this.send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } });
       return;
     }
+    if (message.method && message.id == null) {
+      this.onNotification?.(message);
+      return;
+    }
     const request = this.pending.get(message.id);
     if (!request) return;
     if (message.error) request.finish(new Error(message.error.message || 'Remote MCP request failed.'));
@@ -302,18 +308,19 @@ class Remote {
 
   request(method, params, milliseconds, signal) {
     return new Promise((resolveRequest, reject) => {
-      signal.throwIfAborted();
+      signal?.throwIfAborted();
       const id = ++this.nextId;
-      const timer = setTimeout(() => this.close(new Error('The remote MCP call timed out. Check the target before repeating a write or command.')), milliseconds);
+      const timer = milliseconds === undefined ? undefined : setTimeout(() =>
+        this.close(new Error('The remote MCP call timed out. Check the target before repeating a write or command.')), milliseconds);
       const abort = () => this.close(new Error('The remote MCP call was cancelled. Check the target before repeating a write or command.'));
       const finish = (error, result) => {
         if (!this.pending.delete(id)) return;
         clearTimeout(timer);
-        signal.removeEventListener('abort', abort);
+        signal?.removeEventListener('abort', abort);
         if (error) reject(error); else resolveRequest(result);
       };
       this.pending.set(id, { finish });
-      signal.addEventListener('abort', abort, { once: true });
+      signal?.addEventListener('abort', abort, { once: true });
       this.send({ jsonrpc: '2.0', id, method, params }, error => { if (error) finish(error); });
     });
   }
@@ -342,17 +349,17 @@ function clearIdleTimer(lane) {
 
 function scheduleIdleClose(lane) {
   const remote = lane.remote;
-  if (stopped || lane.queuedCalls || !remote || remote.closed) return;
+  if (stopped || lane.idleTimer || lane.queuedCalls || !remote || remote.closed || remote.activeProcesses) return;
   lane.idleTimer = setTimeout(() => {
     lane.idleTimer = undefined;
-    if (lane.queuedCalls || lane.remote !== remote) return;
+    if (lane.queuedCalls || lane.remote !== remote || remote.activeProcesses) return;
     lane.remote = null;
     lane.tail = remote.close();
   }, sshIdleTimeout);
   lane.idleTimer.unref();
 }
 
-function operation(name, args, alias, workingDirectory) {
+function claudeOperation(name, args, alias, workingDirectory) {
   if (name === 'SetWorkingDirectory_remote_ssh') {
     const directory = linuxPath(posix.resolve(workingDirectory, args.path), alias, 'working directory');
     return { name: 'Bash', arguments: {
@@ -365,7 +372,6 @@ function operation(name, args, alias, workingDirectory) {
     const script = [
       'unset SSH_CONNECTION SSH_CLIENT SSH_TTY SSH_AUTH_SOCK SSH_AGENT_PID',
       'unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_SESSION_ACCESS_TOKEN CLAUDE_API_KEY',
-      ...(codexBackend ? ['unset OPENAI_API_KEY CODEX_API_KEY CHATGPT_AUTH_TOKEN'] : []),
       'cd -- ' + quote(workingDirectory) + ' && {',
       args.command,
       '}',
@@ -412,29 +418,36 @@ async function callTool(name, args, signal) {
       signal.throwIfAborted();
       if (stopped) throw new Error('The MCP client is closing.');
       if (lane.route !== route) {
-        lane.remote?.close();
+        await lane.remote?.close();
         lane.remote = null;
         lane.route = route;
         lane.workingDirectory = target.projectDir;
       }
       if (!lane.remote || lane.remote.closed) {
+        if (name === 'write_stdin_remote_ssh') throw new Error('The command session is no longer connected. Start a new command on this target.');
         const remote = await Remote.connect(target, signal);
         if (stopped) {
           remote.close();
           throw new Error('The MCP client is closing.');
         }
         lane.remote = remote;
+        if (codexBackend) {
+          remote.onActivityChange = () => {
+            if (lane.remote === remote) scheduleIdleClose(lane);
+          };
+        }
       }
       if (lane.workingDirectory !== target.projectDir) {
         label = label.trimEnd() + ' cwd=' + lane.workingDirectory + '\n';
       }
-      const { deadline, ...request } = operation(name, args, target.alias, lane.workingDirectory);
-      if (!codexBackend && !lane.remote.available.has(request.name)) {
-        throw new Error('The remote MCP did not expose ' + request.name + '.');
+      let result;
+      if (codexBackend) {
+        result = await codexBackend.call(lane.remote, name, args, lane.workingDirectory, signal);
+      } else {
+        const { deadline, ...request } = claudeOperation(name, args, target.alias, lane.workingDirectory);
+        if (!lane.remote.available.has(request.name)) throw new Error('The remote MCP did not expose ' + request.name + '.');
+        result = await lane.remote.request('tools/call', request, deadline, signal);
       }
-      const result = codexBackend
-        ? await codexBackend.call(lane.remote, request, lane.workingDirectory, deadline, signal)
-        : await lane.remote.request('tools/call', request, deadline, signal);
       if (!result || !Array.isArray(result.content)) throw new Error('Invalid tool result from the remote MCP.');
       if (name === 'SetWorkingDirectory_remote_ssh' && !result.isError) {
         const { stdout } = JSON.parse(result.content.find(item => item.type === 'text')?.text ?? '{}');
