@@ -8,11 +8,28 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 const configPath = resolve(process.argv[2] ?? 'targets.json');
-const codexBackend = process.argv[3] === 'codex' ? await import('../codex-ssh-mcp/backend.mjs') : null;
-const gatewayName = codexBackend ? 'codex-ssh-mcp' : 'claude-ssh-mcp';
-const instructionsFile = new URL(codexBackend ? '../codex-ssh-mcp/AGENTS.md' : './AGENT.md', import.meta.url);
+const mode = process.argv[3] ?? 'claude';
+if (!['claude', 'codex', 'agy'].includes(mode)) {
+  throw new Error('Unsupported gateway mode: ' + mode + '. Expected claude, codex, or agy.');
+}
+const cliRuntimeOverride = process.argv[4];
+if (cliRuntimeOverride !== undefined) {
+  if (!['native', 'python'].includes(cliRuntimeOverride)) {
+    throw new Error('Unsupported runtime override: ' + cliRuntimeOverride + '. Expected native or python.');
+  }
+  if (mode === 'agy' && cliRuntimeOverride !== 'python') {
+    throw new Error('agy mode only supports the "python" runtime.');
+  }
+}
+const claudePythonBackend = mode === 'claude' ? await import('./python-backend.mjs') : null;
+const codexBackend = mode === 'codex' ? await import('../codex-ssh-mcp/backend.mjs') : null;
+const codexPythonBackend = mode === 'codex' ? await import('../codex-ssh-mcp/python-backend.mjs') : null;
+const agyBackend = mode === 'agy' ? await import('../agy-ssh-mcp/backend.mjs') : null;
+const toolBackend = codexBackend ?? agyBackend;
+const gatewayName = agyBackend?.gatewayName ?? (codexBackend ? 'codex-ssh-mcp' : 'claude-ssh-mcp');
+const instructionsFile = agyBackend?.instructionsFile ?? new URL(codexBackend ? '../codex-ssh-mcp/AGENTS.md' : './AGENT.md', import.meta.url);
 const protocolVersions = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
-const gatewayVersion = codexBackend ? '2.0.0' : '1.4.0';
+const gatewayVersion = agyBackend?.gatewayVersion ?? (codexBackend ? '2.1.0' : '1.5.0');
 const sshIdleTimeout = 10 * 60_000;
 const ssh = process.platform === 'win32'
   ? join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'OpenSSH', 'ssh.exe')
@@ -56,7 +73,7 @@ function tool(name, description, properties, required, annotations) {
   return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false }, annotations };
 }
 const gatewayTools = [
-  tool('ListTargets_remote_ssh', 'Remote SSH counterpart to listing local workspaces. Lists configured remote SSH aliases, project directories, and current working directories without opening SSH connections.', {}, [], { readOnlyHint: true }),
+  tool('ListTargets_remote_ssh', 'Remote SSH counterpart to listing local workspaces. Lists configured remote SSH aliases, runtimes, project directories, and current working directories without opening SSH connections.', {}, [], { readOnlyHint: true }),
   tool('SetWorkingDirectory_remote_ssh', 'Remote SSH counterpart to changing the local working directory. Sets the selected remote server’s working directory for this MCP session. Future file and command calls on that target use it. Resolve relative paths from its current directory and wait for success before calling other tools.', {
     target: targetProperty, path: pathProperty,
   }, ['target', 'path'], { readOnlyHint: false, destructiveHint: false, openWorldHint: true }),
@@ -81,7 +98,7 @@ const claudeTools = [
     timeout: { type: 'integer', minimum: 1000, maximum: 600000, description: 'Timeout in milliseconds. Default 90000.' },
   }, ['target', 'command'], { readOnlyHint: false, destructiveHint: true, openWorldHint: true }),
 ];
-const tools = [...gatewayTools, ...(codexBackend?.defineTools(tool, targetProperty, pathProperty) ?? claudeTools)];
+const tools = [...gatewayTools, ...(toolBackend?.defineTools(tool, targetProperty, pathProperty) ?? claudeTools)];
 const toolDefinitions = new Map(tools.map(item => [item.name, item]));
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 const content = text => ({ type: 'text', text });
@@ -99,6 +116,47 @@ function describeTools(aliases) {
   });
 }
 
+function validateValue(schema, value, name) {
+  if (schema.type === 'integer') {
+    if (!Number.isSafeInteger(value) || value < (schema.minimum ?? -Infinity) || value > (schema.maximum ?? Infinity)) {
+      throw new Error('Invalid integer argument: ' + name);
+    }
+    return;
+  }
+  if (schema.type === 'array') {
+    if (!Array.isArray(value)) throw new Error('Invalid array argument: ' + name);
+    if (schema.items) {
+      for (let i = 0; i < value.length; i++) {
+        validateValue(schema.items, value[i], name + '[' + i + ']');
+      }
+    }
+    return;
+  }
+  if (schema.type === 'object') {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new Error('Invalid object argument: ' + name);
+    }
+    for (const req of schema.required ?? []) {
+      if (!Object.hasOwn(value, req)) throw new Error('Missing argument: ' + name + '.' + req);
+    }
+    if (schema.properties) {
+      for (const [key, entry] of Object.entries(value)) {
+        const prop = schema.properties[key];
+        if (!prop) throw new Error('Unexpected argument: ' + name + '.' + key);
+        validateValue(prop, entry, name + '.' + key);
+      }
+    }
+    return;
+  }
+  if (typeof value !== schema.type || (typeof value === 'string' &&
+      (value.includes('\0') || value.length < (schema.minLength ?? 0)))) {
+    throw new Error('Invalid argument: ' + name);
+  }
+  if (schema.enum && !schema.enum.includes(value)) {
+    throw new Error('Invalid argument: ' + name + '. Expected one of: ' + schema.enum.join(', '));
+  }
+}
+
 function validateArguments(definition, args) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Tool arguments must be an object.');
   for (const name of definition.inputSchema.required) {
@@ -107,14 +165,7 @@ function validateArguments(definition, args) {
   for (const [name, value] of Object.entries(args)) {
     const property = definition.inputSchema.properties[name];
     if (!property) throw new Error('Unexpected argument: ' + name);
-    if (property.type === 'integer') {
-      if (!Number.isSafeInteger(value) || value < property.minimum || value > (property.maximum ?? Infinity)) {
-        throw new Error('Invalid integer argument: ' + name);
-      }
-    } else if (typeof value !== property.type || (typeof value === 'string' &&
-        (value.includes('\0') || value.length < (property.minLength ?? 0)))) {
-      throw new Error('Invalid argument: ' + name);
-    }
+    validateValue(property, value, name);
   }
 }
 
@@ -123,6 +174,52 @@ function linuxPath(value, target, field) {
     throw new Error(target + ' requires an absolute Linux ' + field + ' path.');
   }
   return posix.resolve(value);
+}
+
+function backendForTarget(target) {
+  if (mode === 'agy') return agyBackend;
+  if (mode === 'codex') return target.runtime === 'python' ? codexPythonBackend : codexBackend;
+  return target.runtime === 'python' ? claudePythonBackend : null;
+}
+
+function parseRuntimeField(raw, scopeLabel) {
+  if (raw === undefined) return undefined;
+  if (typeof raw === 'string') {
+    if (raw !== 'native' && raw !== 'python') {
+      throw new Error(scopeLabel + ' runtime must be "native" or "python".');
+    }
+    return raw;
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [key, val] of Object.entries(raw)) {
+      if (!['claude', 'codex', 'agy'].includes(key)) {
+        throw new Error(scopeLabel + ' runtime has unknown mode key: ' + key);
+      }
+      if (val !== 'native' && val !== 'python') {
+        throw new Error(scopeLabel + ' runtime.' + key + ' must be "native" or "python".');
+      }
+      if (key === 'agy' && val !== 'python') {
+        throw new Error(scopeLabel + ' runtime.agy only supports "python".');
+      }
+    }
+    return raw[mode];
+  }
+  throw new Error(scopeLabel + ' runtime must be "native", "python", or an object keyed by mode (claude, codex, agy).');
+}
+
+function resolveTargetRuntime(topRuntime, entry, name) {
+  const entryRuntime = parseRuntimeField(entry.runtime, name);
+  if (mode === 'agy') return 'python';
+  if (cliRuntimeOverride !== undefined) return cliRuntimeOverride;
+  if (entryRuntime !== undefined) return entryRuntime;
+  if (topRuntime !== undefined) return topRuntime;
+  const binaryField = mode === 'codex' ? 'codexBinary' : 'claudeBinary';
+  if (entry[binaryField] != null) return 'native';
+  throw new Error(
+    name + ' has no runtime configured and no ' + binaryField +
+    '. Set "runtime": "python" (top-level or per-target) for zero-install Python mode, or configure installRoot and ' +
+    binaryField + ' for "native" mode.'
+  );
 }
 
 async function readTargets() {
@@ -135,26 +232,39 @@ async function readTargets() {
   if (!config?.targets || typeof config.targets !== 'object' || Array.isArray(config.targets)) {
     throw new Error('targets.json must contain a targets object.');
   }
+  const topRuntime = parseRuntimeField(config.runtime, 'targets.json top-level');
   const targets = new Map();
   for (const [name, entry] of Object.entries(config.targets)) {
     const alias = name.toLowerCase();
     if (!/^[a-z0-9][a-z0-9_.-]{0,127}$/.test(alias) || targets.has(alias) || !entry || typeof entry !== 'object') {
       throw new Error('Invalid or duplicate SSH alias in targets.json: ' + name);
     }
-    const installRoot = linuxPath(entry.installRoot, name, 'installRoot');
-    if (installRoot === '/') throw new Error(name + ' installRoot must be a dedicated directory.');
-    const projectDir = linuxPath(entry.projectDir ?? installRoot, name, 'projectDir');
     const sshConfig = entry.sshConfig ?? config.sshConfig ?? '~/.ssh/config';
     if (typeof sshConfig !== 'string' || !sshConfig.trim() || /[\0\r\n]/.test(sshConfig)) {
       throw new Error(name + ' has an invalid sshConfig path.');
     }
     const configFile = resolve(dirname(configPath), sshConfig.replace(/^~(?=[\\/]|$)/, () => homedir()));
+    const runtime = resolveTargetRuntime(topRuntime, entry, name);
+    if (mode === 'agy') {
+      const parsed = agyBackend.parseTarget(entry, name, linuxPath);
+      targets.set(alias, { alias, runtime, configFile, ...parsed });
+      continue;
+    }
+    if (runtime === 'python') {
+      const pyBackend = mode === 'codex' ? codexPythonBackend : claudePythonBackend;
+      const parsed = pyBackend.parseTarget(entry, name, linuxPath);
+      targets.set(alias, { alias, runtime, configFile, ...parsed });
+      continue;
+    }
+    const installRoot = linuxPath(entry.installRoot, name, 'installRoot');
+    if (installRoot === '/') throw new Error(name + ' installRoot must be a dedicated directory.');
+    const projectDir = linuxPath(entry.projectDir ?? installRoot, name, 'projectDir');
     const binaryField = codexBackend ? 'codexBinary' : 'claudeBinary';
     const binary = linuxPath(entry[binaryField], name, binaryField);
     if (!binary.startsWith(installRoot + '/')) {
       throw new Error(name + ' ' + binaryField + ' must be inside installRoot.');
     }
-    targets.set(alias, { alias, configFile, installRoot, projectDir, binary });
+    targets.set(alias, { alias, runtime, configFile, installRoot, projectDir, binary });
   }
   return targets;
 }
@@ -171,7 +281,12 @@ async function onTargetsChanged() {
   }
 }
 
-function launchCommand({ installRoot, projectDir, binary }) {
+function launchCommand(target) {
+  if (target.runtime === 'python') {
+    const backend = backendForTarget(target);
+    return backend.launchCommand(target, quote, captureServerShell);
+  }
+  const { installRoot, projectDir, binary } = target;
   const root = installRoot + '/.' + gatewayName;
   const sharedEnvironment = 'HOME="$session/home" XDG_CONFIG_HOME="$session/config" XDG_CACHE_HOME="$session/cache" XDG_DATA_HOME="$session/data" TMPDIR="$session/tmp" PATH=/usr/local/bin:/usr/bin:/bin SHELL=/bin/bash LANG=C.UTF-8 CLAUDE_SSH_BASH_ENV="$session/bash.env"';
   const providerEnvironment = codexBackend
@@ -197,7 +312,7 @@ function launchCommand({ installRoot, projectDir, binary }) {
   ].join('\n');
 }
 
-function sshFailure(text) {
+function sshFailure(text, target) {
   if (/host key verification failed|host identification has changed|no .+ host key is known/i.test(text)) {
     return 'SSH host key verification failed. Check this alias and its known_hosts entry locally.';
   }
@@ -210,13 +325,18 @@ function sshFailure(text) {
   if (/could not resolve hostname|bad configuration option|cannot open user config file/i.test(text)) {
     return 'OpenSSH could not resolve the alias or load its configured SSH file.';
   }
-  return 'The SSH process stopped. Check the alias, remote project path, and remote ' + (codexBackend ? 'Codex' : 'Claude Code') + ' installation.';
+  if (/AGY_SSH_NO_PYTHON3|SSH_MCP_NO_PYTHON3/.test(text)) {
+    return 'Python 3 was not found on the remote server. Install python3 or set pythonBinary in targets.json.';
+  }
+  const expected = target?.runtime === 'python' ? 'Python 3' : codexBackend ? 'Codex' : 'Claude Code';
+  return 'The SSH process stopped. Check the alias, remote project path, and remote ' + expected + ' installation.';
 }
 
 class Remote {
   constructor(target, child) {
     this.target = target;
     this.child = child;
+    this.omitJsonRpcField = mode === 'codex' && target.runtime === 'native';
     this.pending = new Map();
     this.nextId = 0;
     this.closed = false;
@@ -227,7 +347,7 @@ class Remote {
     child.stdin.on('error', () => {});
     this.exited = new Promise(resolveExit => {
       child.once('close', () => {
-        this.fail(new Error(sshFailure(this.stderr)));
+        this.fail(new Error(sshFailure(this.stderr, this.target)));
         resolveExit();
       });
     });
@@ -243,7 +363,7 @@ class Remote {
       }));
     } catch (error) {
       signal.throwIfAborted();
-      throw new Error(sshFailure(error.stderr ?? ''));
+      throw new Error(sshFailure(error.stderr ?? '', target));
     }
     if (/^(?:sendenv|setenv)\s+\S/im.test(settings)) {
       throw new Error('This alias forwards SSH environment variables. Use a configuration without effective SendEnv or SetEnv entries.');
@@ -254,8 +374,9 @@ class Remote {
     });
     const remote = new Remote(target, child);
     try {
-      if (codexBackend) {
-        await codexBackend.initialize(remote, gatewayVersion, signal);
+      const backend = backendForTarget(target);
+      if (backend) {
+        await backend.initialize(remote, gatewayVersion, signal);
         return remote;
       }
       await remote.request('initialize', {
@@ -281,7 +402,7 @@ class Remote {
       if (line.trim()) this.close(new Error('Unexpected output on the SSH MCP channel. Check the remote shell startup scripts.'));
       return;
     }
-    if (!message || (!codexBackend && message.jsonrpc !== '2.0')) return;
+    if (!message || (!this.omitJsonRpcField && message.jsonrpc !== '2.0')) return;
     if (message.method && message.id != null) {
       if (message.method === 'ping') this.send({ jsonrpc: '2.0', id: message.id, result: {} });
       else this.send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } });
@@ -303,7 +424,7 @@ class Remote {
       return;
     }
     const { jsonrpc, ...payload } = value;
-    this.child.stdin.write(JSON.stringify(codexBackend ? payload : value) + '\n', callback);
+    this.child.stdin.write(JSON.stringify(this.omitJsonRpcField ? payload : value) + '\n', callback);
   }
 
   request(method, params, milliseconds, signal) {
@@ -399,7 +520,7 @@ async function callTool(name, args, signal) {
       const listing = [...targets.values()].map(target => {
         const lane = routes.get(target.alias);
         const workingDirectory = lane?.route === JSON.stringify(target) ? lane.workingDirectory : target.projectDir;
-        return { target: target.alias, projectDir: target.projectDir, workingDirectory };
+        return { target: target.alias, runtime: target.runtime, projectDir: target.projectDir, workingDirectory };
       });
       return { content: [content(JSON.stringify(listing, null, 2))] };
     }
@@ -425,13 +546,17 @@ async function callTool(name, args, signal) {
       }
       if (!lane.remote || lane.remote.closed) {
         if (name === 'write_stdin_remote_ssh') throw new Error('The command session is no longer connected. Start a new command on this target.');
+        if (agyBackend) {
+          const disconnected = agyBackend.handleDisconnectedCall(name, args, target);
+          if (disconnected) return disconnected;
+        }
         const remote = await Remote.connect(target, signal);
         if (stopped) {
           remote.close();
           throw new Error('The MCP client is closing.');
         }
         lane.remote = remote;
-        if (codexBackend) {
+        if (codexBackend || agyBackend) {
           remote.onActivityChange = () => {
             if (lane.remote === remote) scheduleIdleClose(lane);
           };
@@ -441,8 +566,9 @@ async function callTool(name, args, signal) {
         label = label.trimEnd() + ' cwd=' + lane.workingDirectory + '\n';
       }
       let result;
-      if (codexBackend) {
-        result = await codexBackend.call(lane.remote, name, args, lane.workingDirectory, signal);
+      const backend = backendForTarget(target);
+      if (backend) {
+        result = await backend.call(lane.remote, name, args, lane.workingDirectory, signal);
       } else {
         const { deadline, ...request } = claudeOperation(name, args, target.alias, lane.workingDirectory);
         if (!lane.remote.available.has(request.name)) throw new Error('The remote MCP did not expose ' + request.name + '.');

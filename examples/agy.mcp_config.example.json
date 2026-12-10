@@ -1,0 +1,22 @@
+{
+  "mcpServers": {
+    "agy_ssh": {
+      "command": "node",
+      "args": [
+        "/path/to/ssh-remote-mcp/claude-ssh-mcp/gateway.mjs",
+        "/path/to/ssh-remote-mcp/targets.json",
+        "agy"
+      ],
+      "timeoutSeconds": 600,
+      "tools": {
+        "ListTargets_remote_ssh": { "eager": true },
+        "SetWorkingDirectory_remote_ssh": { "eager": true },
+        "read_file_remote_ssh": { "eager": true },
+        "write_file_remote_ssh": { "eager": true },
+        "edit_file_remote_ssh": { "eager": true },
+        "run_command_remote_ssh": { "eager": true },
+        "manage_task_remote_ssh": { "eager": true }
+      }
+    }
+  }
+}
